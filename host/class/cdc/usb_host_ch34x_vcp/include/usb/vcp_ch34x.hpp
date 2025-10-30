@@ -16,6 +16,7 @@
 #define CH340_PID                  (0x7522)
 #define CH340_PID_1                (0x7523)
 #define CH341_PID                  (0x5523)
+#define CH342_PID                  (0x55D2) // CH342 has two serial interfaces (e.g., MI_00 and MI_02)
 #define CH343_PID                  (0x55D3)
 
 namespace esp_usb {
@@ -55,7 +56,7 @@ public:
 
     // List of supported VIDs and PIDs
     static constexpr uint16_t vid = NANJING_QINHENG_MICROE_VID;
-    static constexpr std::array<uint16_t, 4> pids = {CH340_PID, CH340_PID_1, CH341_PID, CH343_PID};
+    static constexpr std::array<uint16_t, 5> pids = {CH340_PID, CH340_PID_1, CH341_PID, CH342_PID, CH343_PID};
 
 private:
     const uint8_t intf;
