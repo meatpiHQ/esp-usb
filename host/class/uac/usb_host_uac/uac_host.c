@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -276,25 +276,58 @@ static esp_err_t _ring_buffer_push(RingbufHandle_t ringbuf_hdl, uint8_t *buf, si
 static esp_err_t _ring_buffer_pop(RingbufHandle_t ringbuf_hdl, uint8_t *buf, size_t req_bytes, size_t *read_bytes, TickType_t ticks_to_wait)
 {
     assert(ringbuf_hdl && buf && read_bytes);
-    uint8_t *buf_rcv = xRingbufferReceiveUpTo(ringbuf_hdl, read_bytes, ticks_to_wait, req_bytes);
-
-    if (!buf_rcv) {
-        return ESP_FAIL;
+    /* Read up to req_bytes, blocking up to ticks_to_wait in total.
+     * xRingbufferReceiveUpTo may return fewer bytes than requested even if
+     * the caller asked for more, so loop until we've collected the full
+     * amount or the timeout expires. If nothing is read before timeout,
+     * return ESP_ERR_TIMEOUT. If some bytes were read and timeout expires, return
+     * ESP_OK with the actual number of bytes read.
+     */
+    if (req_bytes == 0) {
+        *read_bytes = 0;
+        return ESP_OK;
     }
 
-    memcpy(buf, buf_rcv, *read_bytes);
-    vRingbufferReturnItem(ringbuf_hdl, (void *)(buf_rcv));
+    size_t total_read = 0;
+    TickType_t start_ticks = xTaskGetTickCount();
 
-    size_t read_bytes2 = 0;
-    if (*read_bytes < req_bytes) {
-        buf_rcv = xRingbufferReceiveUpTo(ringbuf_hdl, &read_bytes2, 0, req_bytes - *read_bytes);
-        if (buf_rcv) {
-            memcpy(buf + *read_bytes, buf_rcv, read_bytes2);
-            *read_bytes += read_bytes2;
-            vRingbufferReturnItem(ringbuf_hdl, (void *)(buf_rcv));
+    while (total_read < req_bytes) {
+        size_t chunk_read = 0;
+        size_t want = req_bytes - total_read;
+
+        /* compute remaining ticks to wait */
+        TickType_t elapsed = xTaskGetTickCount() - start_ticks;
+        TickType_t remain = 0;
+        if (ticks_to_wait == portMAX_DELAY) {
+            remain = portMAX_DELAY;
+        } else if (elapsed >= ticks_to_wait) {
+            remain = 0;
+        } else {
+            remain = ticks_to_wait - elapsed;
+        }
+
+        uint8_t *buf_rcv = xRingbufferReceiveUpTo(ringbuf_hdl, &chunk_read, remain, want);
+
+        if (!buf_rcv) {
+            /* nothing available within remaining timeout */
+            break;
+        }
+
+        /* copy received chunk */
+        memcpy(buf + total_read, buf_rcv, chunk_read);
+        vRingbufferReturnItem(ringbuf_hdl, (void *)buf_rcv);
+        total_read += chunk_read;
+        if (chunk_read == 0) {
+            /* defensive: in case the chunk is zero length */
+            break;
         }
     }
 
+    if (total_read == 0) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    *read_bytes = total_read;
     return ESP_OK;
 }
 
@@ -773,7 +806,8 @@ static esp_err_t uac_host_interface_add(uac_device_t *uac_device, uint8_t iface_
                 iface_alt->interval = ep_desc->bInterval;
                 uac_iface->dev_info.type = (ep_desc->bEndpointAddress & UAC_EP_DIR_IN) ? UAC_STREAM_RX : UAC_STREAM_TX;
                 uac_ac_feature_unit_desc_t *feature_unit_desc = _uac_host_device_find_feature_unit((uint8_t *)uac_device->cs_ac_desc,
-                        iface_alt->connected_terminal, !(ep_desc->bEndpointAddress & UAC_EP_DIR_IN));
+                                                                                                   iface_alt->connected_terminal,
+                                                                                                   !(ep_desc->bEndpointAddress & UAC_EP_DIR_IN));
                 if (feature_unit_desc) {
                     iface_alt->feature_unit = feature_unit_desc->bUnitID;
                     uint8_t ch_num = 0;
@@ -941,9 +975,9 @@ static esp_err_t _uac_host_device_connected(uint8_t addr)
 
     // Create UAC interfaces list in RAM, connected to the particular USB dev
     if (is_uac_device) {
-#ifdef CONFIG_PRINTF_UAC_CONFIGURATION_DESCRIPTOR
+#ifdef CONFIG_UAC_PRINTF_CONFIGURATION_DESCRIPTOR
         print_uac_descriptors(config_desc);
-#endif
+#endif // CONFIG_UAC_PRINTF_CONFIGURATION_DESCRIPTOR
         // Create Interfaces list for a possibility to claim Interface
         UAC_RETURN_ON_ERROR(uac_host_interface_check(addr, config_desc), "uac stream interface not found");
     } else {
@@ -1072,7 +1106,7 @@ static esp_err_t uac_host_interface_claim_and_prepare_transfer(uac_iface_t *ifac
     // Claim Interface
 
     UAC_RETURN_ON_ERROR(usb_host_interface_claim(s_uac_driver->client_handle, iface->parent->dev_hdl, iface->dev_info.iface_num,
-                        iface->cur_alt + 1), "Unable to claim Interface");
+                                                 iface->cur_alt + 1), "Unable to claim Interface");
     // alloc a list of usb transfer
     uint32_t packet_size = iface->iface_alt[iface->cur_alt].ep_mps;
     iface->xfer_list = calloc(iface->xfer_num, sizeof(usb_transfer_t *));
@@ -1263,9 +1297,13 @@ static esp_err_t uac_host_interface_suspend(uac_iface_t *iface)
     iface->state = UAC_INTERFACE_STATE_SUSPENDING;
 
     // Set Interface alternate setting to 0
-    usb_setup_packet_t request;
-    USB_SETUP_PACKET_INIT_SET_INTERFACE(&request, iface->dev_info.iface_num, 0);
-    esp_err_t ret = uac_cs_request_set(iface->parent, (uac_cs_request_t *)&request);
+    usb_setup_packet_t usb_request;
+    USB_SETUP_PACKET_INIT_SET_INTERFACE(&usb_request, iface->dev_info.iface_num, 0);
+
+    // memcpy, because of alignment warning
+    uac_cs_request_t uac_request = {0};
+    memcpy(&uac_request, &usb_request, sizeof(usb_setup_packet_t));
+    esp_err_t ret = uac_cs_request_set(iface->parent, &uac_request);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Set Interface %d-%d Failed", iface->dev_info.iface_num, 0);
     } else {
@@ -1308,15 +1346,19 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
     UAC_RETURN_ON_FALSE((UAC_INTERFACE_STATE_READY == iface->state), ESP_ERR_INVALID_STATE, "Interface wrong state");
 
     // Set Interface alternate setting
-    usb_setup_packet_t request;
-    USB_SETUP_PACKET_INIT_SET_INTERFACE(&request, iface->dev_info.iface_num, iface->cur_alt + 1);
-    UAC_RETURN_ON_ERROR(uac_cs_request_set(iface->parent, (uac_cs_request_t *)&request), "Unable to set Interface alternate");
+    usb_setup_packet_t usb_request;
+    USB_SETUP_PACKET_INIT_SET_INTERFACE(&usb_request, iface->dev_info.iface_num, iface->cur_alt + 1);
+
+    // memcpy, because of alignment warning
+    uac_cs_request_t uac_request = {0};
+    memcpy(&uac_request, &usb_request, sizeof(usb_setup_packet_t));
+    UAC_RETURN_ON_ERROR(uac_cs_request_set(iface->parent, &uac_request), "Unable to set Interface alternate");
     ESP_LOGI(TAG, "Set Interface %d-%d", iface->dev_info.iface_num, iface->cur_alt + 1);
     // Set endpoint frequency control
     if (iface->iface_alt[iface->cur_alt].freq_ctrl_supported) {
         ESP_LOGI(TAG, "Set EP %02X frequency %"PRIu32, iface->iface_alt[iface->cur_alt].ep_addr, iface->iface_alt[iface->cur_alt].cur_sampling_freq);
         UAC_RETURN_ON_ERROR(uac_cs_request_set_ep_frequency(iface, iface->iface_alt[iface->cur_alt].ep_addr,
-                            iface->iface_alt[iface->cur_alt].cur_sampling_freq), "Unable to set endpoint frequency");
+                                                            iface->iface_alt[iface->cur_alt].cur_sampling_freq), "Unable to set endpoint frequency");
     }
     // for RX, we just submit all the transfers
     if (iface->dev_info.type == UAC_STREAM_RX) {
@@ -1927,7 +1969,7 @@ esp_err_t uac_host_install(const uac_host_driver_config_t *config)
 
     if (config->create_background_task) {
         BaseType_t task_created = xTaskCreatePinnedToCore(event_handler_task, "USB UAC Host", config->stack_size,
-                                  NULL, config->task_priority, NULL, config->core_id);
+                                                          NULL, config->task_priority, NULL, config->core_id);
         UAC_GOTO_ON_FALSE(task_created, ESP_ERR_NO_MEM, "Unable to create USB UAC Host task");
     }
     ESP_LOGI(TAG, "Install Succeed, Version: %d.%d.%d", USB_HOST_UAC_VER_MAJOR, USB_HOST_UAC_VER_MINOR, USB_HOST_UAC_VER_PATCH);
@@ -2162,7 +2204,7 @@ fail:
     return ret;
 }
 
-esp_err_t uac_host_handle_events(uint32_t timeout)
+esp_err_t uac_host_handle_events(TickType_t timeout)
 {
     UAC_RETURN_ON_FALSE(s_uac_driver != NULL, ESP_ERR_INVALID_STATE, "UAC Driver is not installed");
     s_uac_driver->event_handling_started = true;
@@ -2376,11 +2418,7 @@ esp_err_t uac_host_device_read(uac_host_device_handle_t uac_dev_handle, uint8_t 
     }
     uac_host_interface_unlock(iface);
 
-    size_t data_len = _ring_buffer_get_len(iface->ringbuf);
-    if (data_len > size) {
-        data_len = size;
-    }
-    esp_err_t ret = _ring_buffer_pop(iface->ringbuf, data, data_len, (size_t *)bytes_read, timeout);
+    esp_err_t ret = _ring_buffer_pop(iface->ringbuf, data, size, (size_t *)bytes_read, timeout);
 
     if (ESP_OK != ret) {
         ESP_LOGD(TAG, "RX Ringbuffer read failed");

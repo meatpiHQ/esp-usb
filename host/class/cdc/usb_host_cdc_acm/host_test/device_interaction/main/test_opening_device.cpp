@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -29,7 +29,7 @@ static void _add_mocked_devices(void)
     // Fill mocked devices list
     // CP210x (FS descriptor)
     REQUIRE(ESP_OK == usb_host_mock_add_device(5, (const usb_device_desc_t *)cp210x_device_desc,
-            (const usb_config_desc_t *)cp210x_config_desc));
+                                               (const usb_config_desc_t *)cp210x_config_desc));
 }
 
 
@@ -76,7 +76,8 @@ SCENARIO("Test mocked device opening and closing")
             dev_config.connection_timeout_ms = 1;   // Set small connection timeout, so the usb_host_device_addr_list_fill() is called only once
             int num_of_devices = 0;
             usb_host_device_addr_list_fill_ExpectAnyArgsAndReturn(ESP_OK);
-            // Don't register callback to usb_host_device_addr_list_fill(), we want to use mocked function here
+            // Unregister callback to usb_host_device_addr_list_fill(), we want to use mocked function here
+            usb_host_device_addr_list_fill_Stub(nullptr);
             usb_host_device_addr_list_fill_ReturnThruPtr_num_dev_ret(&num_of_devices);
             REQUIRE(ESP_ERR_NOT_FOUND == cdc_acm_host_open(vid, pid, interface_index, &dev_config, &dev));
         }

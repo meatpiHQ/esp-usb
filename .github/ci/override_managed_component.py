@@ -1,14 +1,42 @@
 #!/usr/bin/env python
 #
-# SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+# SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
 import argparse
+import yaml
 from pathlib import Path
 from glob import glob
-from idf_component_tools.manifest import ManifestManager
+from idf_component_tools.manager import ManifestManager
 
+def find_apps_with_manifest(apps):
+    """
+    Given a list of paths or glob patterns, return a list of directories
+    that contain 'main/idf_component.yml'. Checks one level of subfolders.
+    """
+    apps_with_glob = []
+
+    for app in apps:
+        # Expand wildcards
+        for match in glob(app):
+            p = Path(match)
+
+            if p.is_dir():
+                # Check main/idf_component.yml directly inside
+                manifest = p / "main" / "idf_component.yml"
+                if manifest.exists():
+                    apps_with_glob.append(str(p))
+                    continue  # already found, no need to check subfolders
+
+                # Check one level of subfolders
+                for sub in p.iterdir():
+                    if sub.is_dir():
+                        manifest = sub / "main" / "idf_component.yml"
+                        if manifest.exists():
+                            apps_with_glob.append(str(sub))
+
+    return apps_with_glob
 
 def override_with_local_component(component, local_path, app):
     app_path = Path(app)
@@ -28,22 +56,20 @@ def override_with_local_component(component, local_path, app):
         component_with_namespace = 'espressif/' + component
 
     try:
-        manager.manifest_tree['dependencies'][component_with_namespace] = {
+        manifest_tree = yaml.safe_load(Path(manager.path).read_text())
+        manifest_tree['dependencies'][component_with_namespace] = {
             'version': '*',
             'override_path': str(absolute_local_path)
-            }
+        }
+        with open(manager.path, 'w') as f:
+            yaml.dump(manifest_tree, f, allow_unicode=True, Dumper=yaml.SafeDumper)
     except KeyError:
         print('[Error] {} app does not depend on {}'.format(app, component_with_namespace))
         raise KeyError
 
-    manager.dump()
-
-
 def override_with_local_component_all(component, local_path, apps):
     # Process wildcard, e.g. "app_prefix_*"
-    apps_with_glob = list()
-    for app in apps:
-        apps_with_glob += glob(app)
+    apps_with_glob = find_apps_with_manifest(apps)
 
     # Go through all collected apps
     for app in apps_with_glob:

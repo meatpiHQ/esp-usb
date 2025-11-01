@@ -105,8 +105,6 @@ void bulk_transfer_callback(usb_transfer_t *transfer)
 
             bool return_frame = true; // Default to returning the frame in case streaming has been stopped
             if (invoke_fb_callback) {
-                memcpy((uvc_host_stream_format_t *)&this_frame->vs_format, &uvc_stream->constant.vs_format, sizeof(uvc_host_stream_format_t));
-
                 // Call the user's frame callback. If the callback returns false,
                 // we do not return the frame to the empty queue (i.e., the user wants to keep it for processing)
                 return_frame = uvc_stream->constant.frame_cb(this_frame, uvc_stream->constant.cb_arg);
@@ -122,7 +120,6 @@ void bulk_transfer_callback(usb_transfer_t *transfer)
     }
     case UVC_STREAM_BULK_PACKET_SOF: {
         const uvc_payload_header_t *payload_header = (const uvc_payload_header_t *)payload;
-        assert(!payload_header->bmHeaderInfo.end_of_frame);
 
         // We detected start of new frame. Update Frame ID and start fetching this frame
         uvc_stream->single_thread.current_frame_id   = payload_header->bmHeaderInfo.frame_id;

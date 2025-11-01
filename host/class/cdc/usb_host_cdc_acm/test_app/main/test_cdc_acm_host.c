@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -90,7 +90,7 @@ void usb_lib_task(void *arg)
     // Install USB Host driver. Should only be called once in entire application
     const usb_host_config_t host_config = {
         .skip_phy_setup = skip_phy_setup,
-        .intr_flags = ESP_INTR_FLAG_LEVEL1,
+        .intr_flags = ESP_INTR_FLAG_LOWMED,
     };
     TEST_ASSERT_EQUAL(ESP_OK, usb_host_install(&host_config));
     printf("USB Host installed\n");
@@ -197,6 +197,7 @@ static void new_dev_cb(usb_device_handle_t usb_dev)
 /* Basic test to check CDC communication:
  * open/read/write/close device
  * CDC-ACM specific commands: set/get_line_coding, set_control_line_state */
+#define NUM_ITERATIONS 10
 TEST_CASE("read_write", "[cdc_acm]")
 {
     nb_of_responses = 0;
@@ -217,12 +218,12 @@ TEST_CASE("read_write", "[cdc_acm]")
     TEST_ASSERT_NOT_NULL(cdc_dev);
     vTaskDelay(10);
 
-    TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev, tx_buf, sizeof(tx_buf), 1000));
-    TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev, tx_buf, sizeof(tx_buf), 1000));
-    vTaskDelay(100); // Wait until responses are processed
+    for (int i = 0; i < NUM_ITERATIONS; i++) {
+        TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev, tx_buf, sizeof(tx_buf), 1000));
+    }
+    vTaskDelay(10); // Wait until responses are processed
 
-    // We sent two messages, should get two responses
-    TEST_ASSERT_EQUAL(2, nb_of_responses);
+    TEST_ASSERT_EQUAL(NUM_ITERATIONS, nb_of_responses);
 
     // Clean-up
     TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_close(cdc_dev));
@@ -316,7 +317,7 @@ TEST_CASE("multiple_devices", "[cdc_acm]")
     TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev1, tx_buf, sizeof(tx_buf), 1000));
     TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev2, tx_buf2, sizeof(tx_buf2), 1000));
 
-    vTaskDelay(100); // Wait for RX callbacks
+    vTaskDelay(10); // Wait for RX callbacks
 
     // We sent two messages, should get two responses
     TEST_ASSERT_EQUAL(1, nb_of_responses);
@@ -551,6 +552,19 @@ TEST_CASE("new_device_connection_2", "[cdc_acm]")
     vTaskDelay(20); // Short delay to allow task to be cleaned up
 }
 
+/**
+ * @brief CDC-ACM RX Buffer Test
+ *
+ * This test case verifies the behavior of the CDC-ACM driver when handling RX buffers.
+ * The RX callback can return 'false' to signal that the received data was not processed, which means that next RX data should be appended to the current buffer.
+ *
+ * In case the RX is full, the driver should notify the application.
+ *
+ * -# Install the CDC-ACM driver
+ * -# Open a device with in_buffer_size=512
+ * -# Receive >512 bytes of data in normal operation mode -> no error
+ * -# Receive >512 bytes of data in 'not processed' mode -> error
+ */
 TEST_CASE("rx_buffer", "[cdc_acm]")
 {
     test_install_cdc_driver();
@@ -570,8 +584,9 @@ TEST_CASE("rx_buffer", "[cdc_acm]")
     TEST_ASSERT_NOT_NULL(cdc_dev);
 
     // 1. Send > in_buffer_size bytes of data in normal operation: Expect no error
-    uint8_t tx_data[64] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf};
-    for (int i = 0; i < 10; i++) {
+    // Send 63 bytes of data. 63 because we do not want to send MPS sized packet for Full Speed devices
+    uint8_t tx_data[63] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf};
+    for (int i = 0; i < 10; i++) { // 630 (bytes sent) > 512 (in_buffer_size)
         TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev, tx_data, sizeof(tx_data), 1000));
         vTaskDelay(5);
     }
@@ -709,11 +724,11 @@ TEST_CASE("tx_timeout", "[cdc_acm]")
 
     // TX some data with timeout_ms=0. This will cause a timeout
     TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, cdc_acm_host_data_tx_blocking(cdc_dev, tx_buf, sizeof(tx_buf), 0));
-    vTaskDelay(100); // Wait before trying new TX
+    vTaskDelay(10); // Wait before trying new TX
 
     // TX some data again with greater timeout. This will check normal operation
     TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_data_tx_blocking(cdc_dev, tx_buf, sizeof(tx_buf), 1000));
-    vTaskDelay(100);
+    vTaskDelay(10);
 
     // Clean-up
     TEST_ASSERT_EQUAL(ESP_OK, cdc_acm_host_close(cdc_dev));
